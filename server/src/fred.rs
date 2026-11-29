@@ -588,13 +588,9 @@ fn generate_vix_chart(
     // Footer row: S&P drawdown (left) and VIX term structure (right).
     let footer_y = y + height - 6;
     if let Some(dd) = sp500_drawdown {
-        let color = if dd <= -0.20 {
-            "red"
-        } else if dd <= -0.07 {
-            "#cc8800"
-        } else {
-            "black"
-        };
+        // Text uses only solid panel inks: off-palette colours are dithered
+        // into a faint, fuzzy mix of dots.
+        let color = if dd <= -0.20 { "red" } else { "black" };
         svg.push_str(&format!(
             r#"<text x="{}" y="{}" text-anchor="start" font-size="12" font-weight="bold" fill="{}">S&amp;P {:+.1}% off high</text>"#,
             x + 5, footer_y, color, dd * 100.0
@@ -644,9 +640,9 @@ fn generate_credit_quality_chart(
     let bb_up = data.latest_bb_trend() != LegTrend::Steady;
     let (signal_text, signal_color) = match (ccc_up, bb_up) {
         (true, true) => ("Both Widening", "red"),
-        (true, false) => ("CCC Widening", "#cc8800"),
-        (false, true) => ("BB Widening", "#cc8800"),
-        (false, false) => ("Calm", "#666666"),
+        (true, false) => ("CCC Widening", "black"),
+        (false, true) => ("BB Widening", "black"),
+        (false, false) => ("Calm", "black"),
     };
     svg.push_str(&format!(
         r#"<text x="{}" y="{}" text-anchor="end" font-size="13" font-weight="bold" fill="{}">{}</text>"#,
@@ -683,7 +679,7 @@ fn generate_credit_quality_chart(
             .map(|t| match t {
                 LegTrend::WideningFast => "#ffbbbb",
                 LegTrend::Widening => "#ffeebb",
-                LegTrend::Steady => "#e4ffe4",
+                LegTrend::Steady => "none",
             })
             .collect();
         draw_bands(&mut svg, &frame, points, &band_colors, &clip_id);
@@ -739,7 +735,8 @@ fn generate_credit_quality_chart(
 }
 
 /// Full-height background bands, one colour per sample of `points` (which
-/// supplies the dates); runs of the same colour are merged into a single rect.
+/// supplies the dates); runs of the same colour are merged into a single rect,
+/// and runs coloured `"none"` are left as the white background.
 fn draw_bands(
     svg: &mut String,
     frame: &ChartFrame,
@@ -757,10 +754,12 @@ fn draw_bands(
             let bx = frame.px(&points[start].date);
             let end = if i < n { i } else { n - 1 };
             let bw = (frame.px(&points[end].date) - bx).max(1);
-            svg.push_str(&format!(
+            if colors[start] != "none" {
+                svg.push_str(&format!(
                 r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{}" clip-path="url(#{})"/>"#,
                 bx, frame.y, bw, frame.h, colors[start], clip_id
             ));
+            }
             start = i;
         }
     }
@@ -879,9 +878,9 @@ fn generate_yield_curve_chart(
 
     let (signal_text, signal_color) = match classify_cut_change(rates.three_month_change_bp) {
         CutTrend::CutsFast => ("3M Falling Fast", "red"),
-        CutTrend::Cuts => ("3M Falling", "#cc8800"),
-        CutTrend::Steady if three_last.value > ten_last.value => ("Inverted", "#cc8800"),
-        CutTrend::Steady => ("Normal", "#666666"),
+        CutTrend::Cuts => ("3M Falling", "black"),
+        CutTrend::Steady if three_last.value > ten_last.value => ("Inverted", "black"),
+        CutTrend::Steady => ("Normal", "black"),
     };
     svg.push_str(&format!(
         r#"<text x="{}" y="{}" text-anchor="end" font-size="13" font-weight="bold" fill="{}">{}</text>"#,
@@ -909,7 +908,7 @@ fn generate_yield_curve_chart(
         .map(|t| match t {
             CutTrend::CutsFast => "#ffbbbb",
             CutTrend::Cuts => "#ffeebb",
-            CutTrend::Steady => "#e4ffe4",
+            CutTrend::Steady => "none",
         })
         .collect();
     draw_bands(&mut svg, &frame, &rates.ten_year, &band_colors, &clip_id);
