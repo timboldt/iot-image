@@ -78,6 +78,10 @@ pub enum LegTrend {
     Steady,
 }
 
+/// ~3 years: long enough to show a full credit cycle, and about as far back
+/// as FRED serves the ICE BofA spread series.
+const DEFAULT_DURATION_DAYS: usize = 3 * 365;
+
 /// ~3 months of trading days.
 const LEG_LOOKBACK_OBS: usize = 60;
 /// Calendar days fetched ahead of the window so the first plotted point has a
@@ -300,7 +304,7 @@ async fn fetch_series(
 /// # Arguments
 /// * `api_key` - FRED API key (get one free at https://fred.stlouisfed.org/docs/api/api_key.html)
 /// * `end_date` - Optional end date in YYYYMMDD format (defaults to today)
-/// * `duration` - Optional duration in days (defaults to 365)
+/// * `duration` - Optional duration in days (defaults to `DEFAULT_DURATION_DAYS`)
 ///
 /// # Returns
 /// Result containing FredData on success, or error message on failure
@@ -309,7 +313,7 @@ pub async fn fetch_fred(
     end_date: Option<&str>,
     duration: Option<usize>,
 ) -> Result<FredData, Box<dyn std::error::Error>> {
-    let duration = duration.unwrap_or(365);
+    let duration = duration.unwrap_or(DEFAULT_DURATION_DAYS);
 
     let chart_end_date = match end_date {
         Some(date_str) => NaiveDate::parse_from_str(date_str, "%Y%m%d")
