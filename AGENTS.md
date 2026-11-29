@@ -30,9 +30,9 @@ iot-image/
 │   ├── weather.rs     # OpenWeatherMap One Call 3.0 + forecast/week/mini SVGs
 │   ├── air_quality.rs # OpenWeatherMap air-pollution forecast -> US EPA AQI
 │   ├── stocks.rs      # Twelve Data candlesticks + 2x2 chart grid SVG
-│   ├── fred.rs        # FRED series, yield-curve analysis + "crash monitor" SVG
+│   ├── fred.rs        # FRED series, credit/rates leg analysis + "crash monitor" SVG
 │   ├── weight.rs      # CSV weight data, projections + forecast/velocity SVGs
-│   ├── kalman.rs      # Shared constant-velocity Kalman filter
+│   ├── kalman.rs      # Constant-velocity Kalman filter (weight trend)
 │   ├── bitmap.rs      # SVG -> RGBA -> dithered EPBM bitmap
 │   └── svg_common.rs  # SVG snippets shared across the generators
 ├── client/
@@ -132,6 +132,10 @@ A tri-colour bitmap is the same format using only 0, 1 and 4: 37,896 bytes.
   previously put the dashed threshold lines at the wrong height.
 - Ranges are padded so regime thresholds are always on screen, and those
   thresholds are then always drawn.
+- Every FRED series is fetched by calendar range (never `limit=N`, which spans
+  different periods for series with different calendars), and `ChartFrame`
+  places points by date within one `TimeSpan` shared by all four panels, so a
+  date sits at the same x in each.
 - `weather-overview` serves the **week-ahead** page (`generate_weather_week_svg`),
   not OpenWeatherMap's text overview, which it replaced; the URL was kept so
   the device firmware did not change. Eight daily rows share one temperature
