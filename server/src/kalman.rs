@@ -1,6 +1,5 @@
-//! Shared 1D constant-velocity Kalman filter (state: [position, velocity]).
-//! Used by both the FRED yield-curve velocity series and the weight trend estimator,
-//! which previously carried near-identical copies of this struct with different tuning.
+//! 1D constant-velocity Kalman filter (state: [position, velocity]), used by
+//! the weight trend estimator.
 
 pub struct KalmanFilter {
     x: [f64; 2],

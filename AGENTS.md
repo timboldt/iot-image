@@ -30,9 +30,9 @@ iot-image/
 │   ├── weather.rs     # OpenWeatherMap One Call 3.0 + forecast/week/mini SVGs
 │   ├── air_quality.rs # OpenWeatherMap air-pollution forecast -> US EPA AQI
 │   ├── stocks.rs      # Twelve Data candlesticks + 2x2 chart grid SVG
-│   ├── fred.rs        # FRED series, yield-curve analysis + "crash monitor" SVG
+│   ├── fred.rs        # FRED series, credit/rates leg analysis + "crash monitor" SVG
 │   ├── weight.rs      # CSV weight data, projections + forecast/velocity SVGs
-│   ├── kalman.rs      # Shared constant-velocity Kalman filter
+│   ├── kalman.rs      # Constant-velocity Kalman filter (weight trend)
 │   ├── bitmap.rs      # SVG -> RGBA -> dithered EPBM bitmap
 │   └── svg_common.rs  # SVG snippets shared across the generators
 ├── client/
