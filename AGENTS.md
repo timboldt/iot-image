@@ -132,6 +132,10 @@ A tri-colour bitmap is the same format using only 0, 1 and 4: 37,896 bytes.
   previously put the dashed threshold lines at the wrong height.
 - Ranges are padded so regime thresholds are always on screen, and those
   thresholds are then always drawn.
+- Every FRED series is fetched by calendar range (never `limit=N`, which spans
+  different periods for series with different calendars), and `ChartFrame`
+  places points by date within one `TimeSpan` shared by all four panels, so a
+  date sits at the same x in each.
 - `weather-overview` serves the **week-ahead** page (`generate_weather_week_svg`),
   not OpenWeatherMap's text overview, which it replaced; the URL was kept so
   the device firmware did not change. Eight daily rows share one temperature

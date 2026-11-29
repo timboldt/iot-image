@@ -29,7 +29,12 @@ pub struct DataPoint {
 #[derive(Debug)]
 pub struct FredData {
     pub vix: SeriesData,
-    pub sp500: SeriesData,
+    /// Latest VIX / VIX3M; above 1.0 the volatility term structure is inverted.
+    /// `None` if the VIX3M fetch failed or shares no date with VIX.
+    pub vix_term_ratio: Option<f64>,
+    /// Latest S&P 500 close relative to its high in the window (e.g. -0.042).
+    pub sp500_drawdown: Option<f64>,
+    pub credit_quality: CreditQualityData,
     pub credit_spread: SeriesData,
     pub yield_curve: SeriesData,
     /// Per-point signal classification, parallel to yield_curve.points
@@ -37,6 +42,136 @@ pub struct FredData {
     pub yield_curve_steepening: SteepeningType,
     pub end_date: String,
     pub duration: usize,
+}
+
+/// CCC and BB option-adjusted spreads on shared dates, windowed to the chart.
+///
+/// BB (the strongest junk tier) moves with broad risk appetite; CCC (the
+/// weakest) moves with expected defaults. Classifying each leg separately
+/// separates "weak credits deteriorating" (CCC only) from "broad risk-off"
+/// (BB only) and "systemic stress" (both).
+#[derive(Debug, Default)]
+pub struct CreditQualityData {
+    pub ccc: Vec<DataPoint>,
+    pub bb: Vec<DataPoint>,
+    /// Per-point trend of each leg, parallel to `ccc` and `bb`.
+    pub ccc_trends: Vec<LegTrend>,
+    pub bb_trends: Vec<LegTrend>,
+    /// Latest fractional change of each leg over `LEG_LOOKBACK_OBS`.
+    pub ccc_change: Option<f64>,
+    pub bb_change: Option<f64>,
+}
+
+impl CreditQualityData {
+    fn latest_ccc_trend(&self) -> LegTrend {
+        classify_leg_change(self.ccc_change)
+    }
+
+    fn latest_bb_trend(&self) -> LegTrend {
+        classify_leg_change(self.bb_change)
+    }
+}
+
+/// Direction of one spread over the lookback.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum LegTrend {
+    WideningFast,
+    Widening,
+    #[default]
+    Steady,
+}
+
+/// ~3 months of trading days.
+const LEG_LOOKBACK_OBS: usize = 60;
+/// Calendar days fetched ahead of the window so the first plotted point has a
+/// full lookback behind it.
+const LEG_WARMUP_DAYS: usize = 100;
+// Checked on 2023-11..2026-11 (all the ICE BofA history FRED serves): each
+// leg rose 10%+ over 60 observations on about 20-25% of days and 20%+ on
+// about 10%, the latter covering Aug 2024 (BB), Apr-May 2025 (both) and
+// Oct-Nov 2026 (both).
+const LEG_WIDENING: f64 = 0.10;
+const LEG_WIDENING_FAST: f64 = 0.20;
+
+fn classify_leg_change(change: Option<f64>) -> LegTrend {
+    match change {
+        Some(c) if c >= LEG_WIDENING_FAST => LegTrend::WideningFast,
+        Some(c) if c >= LEG_WIDENING => LegTrend::Widening,
+        _ => LegTrend::Steady,
+    }
+}
+
+/// Fractional change of each point against the one `lookback` samples earlier.
+fn lookback_changes(values: &[f64], lookback: usize) -> Vec<Option<f64>> {
+    (0..values.len())
+        .map(|i| {
+            let prev = values[i.checked_sub(lookback)?];
+            let change = values[i] / prev - 1.0;
+            change.is_finite().then_some(change)
+        })
+        .collect()
+}
+
+/// Inner-joins two series on date, preserving chronological order.
+fn join_on_date(a: &[DataPoint], b: &[DataPoint]) -> Vec<(DataPoint, DataPoint)> {
+    let b_map = build_date_map(b);
+    a.iter()
+        .filter_map(|p| {
+            b_map.get(&p.date).map(|&v| {
+                (
+                    p.clone(),
+                    DataPoint {
+                        date: p.date.clone(),
+                        value: v,
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+/// Builds the windowed CCC/BB panel data. `ccc` and `bb` should include
+/// `LEG_WARMUP_DAYS` of history before `chart_start`.
+fn build_credit_quality(
+    ccc: &[DataPoint],
+    bb: &[DataPoint],
+    chart_start: NaiveDate,
+) -> CreditQualityData {
+    let joined = join_on_date(ccc, bb);
+    let ccc_values: Vec<f64> = joined.iter().map(|(c, _)| c.value).collect();
+    let bb_values: Vec<f64> = joined.iter().map(|(_, b)| b.value).collect();
+    let ccc_changes = lookback_changes(&ccc_values, LEG_LOOKBACK_OBS);
+    let bb_changes = lookback_changes(&bb_values, LEG_LOOKBACK_OBS);
+
+    let mut out = CreditQualityData {
+        ccc_change: ccc_changes.last().copied().flatten(),
+        bb_change: bb_changes.last().copied().flatten(),
+        ..Default::default()
+    };
+    for (((c, b), cc), bc) in joined.into_iter().zip(ccc_changes).zip(bb_changes) {
+        let in_window = NaiveDate::parse_from_str(&c.date, "%Y-%m-%d")
+            .map(|d| d >= chart_start)
+            .unwrap_or(true);
+        if in_window {
+            out.ccc.push(c);
+            out.bb.push(b);
+            out.ccc_trends.push(classify_leg_change(cc));
+            out.bb_trends.push(classify_leg_change(bc));
+        }
+    }
+    out
+}
+
+/// Latest-date ratio of two series that share that date.
+fn latest_ratio(num: &[DataPoint], den: &[DataPoint]) -> Option<f64> {
+    let (n, d) = join_on_date(num, den).pop()?;
+    (d.value > 0.0).then(|| n.value / d.value)
+}
+
+fn drawdown_from_high(points: &[DataPoint]) -> Option<f64> {
+    let last = points.last()?.value;
+    let (_, high) = data_bounds(points);
+    (high > 0.0).then(|| last / high - 1.0)
 }
 
 const YIELD_CURVE_WARMUP_DAYS: usize = 60;
@@ -152,28 +287,20 @@ fn classify_at_point(
 async fn fetch_series(
     api_key: &str,
     series_id: &str,
-    end_date: Option<&str>,
-    duration: usize,
+    end_date: NaiveDate,
+    days: usize,
 ) -> Result<Vec<DataPoint>, Box<dyn std::error::Error>> {
-    let url = if let Some(end) = end_date {
-        // Parse end date from YYYYMMDD format
-        let end_date = NaiveDate::parse_from_str(end, "%Y%m%d")
-            .map_err(|e| format!("Invalid date format. Use YYYYMMDD: {}", e))?;
-
-        // Calculate start date
-        let start_date = end_date - chrono::Duration::days(duration as i64);
-
-        format!(
-            "https://api.stlouisfed.org/fred/series/observations?series_id={}&api_key={}&file_type=json&observation_start={}&observation_end={}&sort_order=desc",
-            series_id, api_key, start_date.format("%Y-%m-%d"), end_date.format("%Y-%m-%d")
-        )
-    } else {
-        // Default: fetch last N days
-        format!(
-            "https://api.stlouisfed.org/fred/series/observations?series_id={}&api_key={}&file_type=json&sort_order=desc&limit={}",
-            series_id, api_key, duration
-        )
-    };
+    // Always a calendar range: a `limit=N` query returns N observations, and
+    // series with different trading calendars would then span different
+    // periods, putting the panels out of step with one another.
+    let start_date = end_date - chrono::Duration::days(days as i64);
+    let url = format!(
+        "https://api.stlouisfed.org/fred/series/observations?series_id={}&api_key={}&file_type=json&observation_start={}&observation_end={}&sort_order=desc",
+        series_id,
+        api_key,
+        start_date.format("%Y-%m-%d"),
+        end_date.format("%Y-%m-%d")
+    );
 
     let client = reqwest::Client::new();
     let response = client.get(&url).send().await?;
@@ -216,24 +343,42 @@ pub async fn fetch_fred(
 ) -> Result<FredData, Box<dyn std::error::Error>> {
     let duration = duration.unwrap_or(365);
 
-    // Determine the actual end date to display
-    let display_end_date = if let Some(date_str) = end_date {
-        date_str.to_string()
-    } else {
-        Local::now().format("%Y%m%d").to_string()
+    let chart_end_date = match end_date {
+        Some(date_str) => NaiveDate::parse_from_str(date_str, "%Y%m%d")
+            .map_err(|e| format!("Invalid date format. Use YYYYMMDD: {}", e))?,
+        None => Local::now().date_naive(),
     };
-
-    let chart_end_date = NaiveDate::parse_from_str(&display_end_date, "%Y%m%d")
-        .unwrap_or_else(|_| Local::now().date_naive());
+    let display_end_date = chart_end_date.format("%Y%m%d").to_string();
     let chart_start_date = chart_end_date - chrono::Duration::days(duration as i64);
 
-    let vix = fetch_series(api_key, "VIXCLS", end_date, duration).await?;
-    let sp500 = fetch_series(api_key, "SP500", end_date, duration).await?;
-    let credit_spread = fetch_series(api_key, "BAMLH0A0HYM2", end_date, duration).await?;
+    let vix = fetch_series(api_key, "VIXCLS", chart_end_date, duration).await?;
+    let sp500 = fetch_series(api_key, "SP500", chart_end_date, duration).await?;
+    // Optional: the term-structure label is dropped rather than failing the page.
+    let vix3m = fetch_series(api_key, "VXVCLS", chart_end_date, duration)
+        .await
+        .unwrap_or_default();
+    let credit_spread = fetch_series(api_key, "BAMLH0A0HYM2", chart_end_date, duration).await?;
+    let ccc = fetch_series(
+        api_key,
+        "BAMLH0A3HYC",
+        chart_end_date,
+        duration + LEG_WARMUP_DAYS,
+    )
+    .await?;
+    let bb = fetch_series(
+        api_key,
+        "BAMLH0A1HYBB",
+        chart_end_date,
+        duration + LEG_WARMUP_DAYS,
+    )
+    .await?;
+    let credit_quality = build_credit_quality(&ccc, &bb, chart_start_date);
+    let vix_term_ratio = latest_ratio(&vix, &vix3m);
+    let sp500_drawdown = drawdown_from_high(&sp500);
     let yield_curve = fetch_series(
         api_key,
         "T10Y3M",
-        end_date,
+        chart_end_date,
         duration + YIELD_CURVE_WARMUP_DAYS,
     )
     .await?;
@@ -241,14 +386,14 @@ pub async fn fetch_fred(
     let dgs10 = fetch_series(
         api_key,
         "DGS10",
-        end_date,
+        chart_end_date,
         duration + YIELD_CURVE_WARMUP_DAYS,
     )
     .await?;
     let dtb3 = fetch_series(
         api_key,
         "DTB3",
-        end_date,
+        chart_end_date,
         duration + YIELD_CURVE_WARMUP_DAYS,
     )
     .await?;
@@ -336,10 +481,9 @@ pub async fn fetch_fred(
             name: "VIX Fear Gauge".to_string(),
             points: vix,
         },
-        sp500: SeriesData {
-            name: "S&P 500".to_string(),
-            points: sp500,
-        },
+        vix_term_ratio,
+        sp500_drawdown,
+        credit_quality,
         credit_spread: SeriesData {
             name: "High Yield Spreads".to_string(),
             points: credit_spread,
@@ -394,6 +538,10 @@ pub fn generate_fred_svg(fred: &FredData, battery_pct: Option<u8>) -> String {
     let end_date = NaiveDate::parse_from_str(&fred.end_date, "%Y%m%d")
         .unwrap_or_else(|_| Local::now().date_naive());
     let start_date = end_date - chrono::Duration::days(fred.duration as i64);
+    let span = TimeSpan {
+        start: start_date,
+        end: end_date,
+    };
     let timeframe = format!(
         "{} to {} ({} days)",
         start_date.format("%b %d, %Y"),
@@ -410,26 +558,28 @@ pub fn generate_fred_svg(fred: &FredData, battery_pct: Option<u8>) -> String {
     let chart_width = 380;
     let chart_height = 200;
     let positions = [
-        (10, 35),   // Top-left (VIX)
-        (410, 35),  // Top-right (S&P 500)
+        (10, 35),   // Top-left (CCC vs BB)
+        (410, 35),  // Top-right (VIX + S&P drawdown)
         (10, 245),  // Bottom-left (Credit Spreads)
         (410, 245), // Bottom-right (Yield Curve)
     ];
 
     // Generate charts
-    svg.push_str(&generate_vix_chart(
-        &fred.vix,
+    svg.push_str(&generate_credit_quality_chart(
+        &fred.credit_quality,
         positions[0].0,
         positions[0].1,
         chart_width,
         chart_height,
+        span,
     ));
-    svg.push_str(&generate_sp500_chart(
-        &fred.sp500,
+    svg.push_str(&generate_vix_chart(
+        fred,
         positions[1].0,
         positions[1].1,
         chart_width,
         chart_height,
+        span,
     ));
     svg.push_str(&generate_credit_spread_chart(
         &fred.credit_spread,
@@ -437,21 +587,25 @@ pub fn generate_fred_svg(fred: &FredData, battery_pct: Option<u8>) -> String {
         positions[2].1,
         chart_width,
         chart_height,
+        span,
     ));
     svg.push_str(&generate_yield_curve_chart(
-        &fred.yield_curve,
-        &fred.yield_curve_signals,
-        &fred.yield_curve_steepening,
+        fred,
         positions[3].0,
         positions[3].1,
         chart_width,
         chart_height,
+        span,
     ));
 
     // Footer with last updated and battery bar
     let footer_y = height - 10;
 
-    svg.push_str(&svg_common::last_updated_text(10.0, footer_y as f64, "start"));
+    svg.push_str(&svg_common::last_updated_text(
+        10.0,
+        footer_y as f64,
+        "start",
+    ));
 
     // Battery bar (if provided)
     let pct = battery_pct.unwrap_or(50);
@@ -476,7 +630,18 @@ pub fn generate_fred_svg(fred: &FredData, battery_pct: Option<u8>) -> String {
     svg
 }
 
-fn generate_vix_chart(series: &SeriesData, x: i32, y: i32, width: i32, height: i32) -> String {
+/// VIX area chart, with the S&P drawdown and VIX term structure as labels.
+fn generate_vix_chart(
+    fred: &FredData,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    span: TimeSpan,
+) -> String {
+    let series = &fred.vix;
+    let term_ratio = fred.vix_term_ratio;
+    let sp500_drawdown = fred.sp500_drawdown;
     let mut svg = String::new();
 
     // Chart border
@@ -513,6 +678,7 @@ fn generate_vix_chart(series: &SeriesData, x: i32, y: i32, width: i32, height: i
     // Pad the range so both regime thresholds stay on screen.
     let (data_min, data_max) = data_bounds(&series.points);
     let frame = ChartFrame::new(
+        span,
         x,
         y,
         width,
@@ -547,90 +713,185 @@ fn generate_vix_chart(series: &SeriesData, x: i32, y: i32, width: i32, height: i
         svg.push_str(&frame.threshold_line(threshold, color));
     }
 
+    // Footer row: S&P drawdown (left) and VIX term structure (right).
+    let footer_y = y + height - 6;
+    if let Some(dd) = sp500_drawdown {
+        let color = if dd <= -0.20 {
+            "red"
+        } else if dd <= -0.07 {
+            "#cc8800"
+        } else {
+            "black"
+        };
+        svg.push_str(&format!(
+            r#"<text x="{}" y="{}" text-anchor="start" font-size="12" font-weight="bold" fill="{}">S&amp;P {:+.1}% off high</text>"#,
+            x + 5, footer_y, color, dd * 100.0
+        ));
+    }
+    if let Some(ratio) = term_ratio {
+        // Above 1.0, near-term protection costs more than 3-month: acute stress.
+        let color = if ratio > 1.0 { "red" } else { "black" };
+        svg.push_str(&format!(
+            r#"<text x="{}" y="{}" text-anchor="end" font-size="12" font-weight="bold" fill="{}">VIX/VIX3M {:.2}</text>"#,
+            x + width - 5, footer_y, color, ratio
+        ));
+    }
+
     svg
 }
 
-fn generate_sp500_chart(series: &SeriesData, x: i32, y: i32, width: i32, height: i32) -> String {
+/// CCC (top) and BB (bottom) in two stacked strips on a shared time axis, each
+/// scaled to its own range so its moves use the full strip height. Each
+/// strip's background shows that leg's change over `LEG_LOOKBACK_OBS`; reading
+/// the two together gives the regime named in the title row.
+fn generate_credit_quality_chart(
+    data: &CreditQualityData,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    span: TimeSpan,
+) -> String {
     let mut svg = String::new();
 
-    // Chart border
     svg.push_str(&format!(
         r#"<rect x="{}" y="{}" width="{}" height="{}" fill="white" stroke="black" stroke-width="2"/>"#,
         x, y, width, height
     ));
+    svg.push_str(&format!(
+        r#"<text x="{}" y="{}" text-anchor="start" font-size="16" font-weight="bold" fill="black">CCC vs BB Spreads</text>"#,
+        x + 5,
+        y + 20
+    ));
 
-    // Title and current value
-    if let Some(last) = series.points.last() {
-        svg.push_str(&format!(
-            r#"<text x="{}" y="{}" text-anchor="start" font-size="16" font-weight="bold" fill="black">{}</text>"#,
-            x + 5,
-            y + 20,
-            svg_common::escape_xml(&series.name)
-        ));
-
-        svg.push_str(&format!(
-            r#"<text x="{}" y="{}" text-anchor="end" font-size="14" fill="black">{:.0}</text>"#,
-            x + width - 5,
-            y + 20,
-            last.value
-        ));
-    }
-
-    if series.points.is_empty() {
+    let (Some(ccc_last), Some(bb_last)) = (data.ccc.last(), data.bb.last()) else {
         return svg;
-    }
+    };
 
-    let (data_min, data_max) = data_bounds(&series.points);
-
-    // Drawdown thresholds, relative to the highest value in the window.
-    let threshold_7 = data_max * 0.93; // -7%
-    let threshold_20 = data_max * 0.80; // -20%
-
-    // Pad the range so the -20% threshold stays on screen.
-    let frame = ChartFrame::new(x, y, width, height, data_min.min(threshold_20), data_max);
-
-    // Gradient: green above -7%, orange down to -20%, red below.
-    let gradient_id = format!("sp500Gradient_{}_{}", x, y);
-    svg.push_str(&gradient_def(
-        &gradient_id,
-        &[
-            (0.0, "red"),
-            (frame.pct(threshold_20), "orange"),
-            (frame.pct(threshold_7), "green"),
-            (100.0, "green"),
-        ],
-    ));
-
-    // Unlike VIX/credit this uses a gradient background rect rather than an
-    // area fill: in a sustained uptrend the line sits near the top and the
-    // filled body would be almost entirely low-price colours, which says
-    // nothing useful.
+    let ccc_up = data.latest_ccc_trend() != LegTrend::Steady;
+    let bb_up = data.latest_bb_trend() != LegTrend::Steady;
+    let (signal_text, signal_color) = match (ccc_up, bb_up) {
+        (true, true) => ("Both Widening", "red"),
+        (true, false) => ("CCC Widening", "#cc8800"),
+        (false, true) => ("BB Widening", "#cc8800"),
+        (false, false) => ("Calm", "#666666"),
+    };
     svg.push_str(&format!(
-        r#"<rect x="{}" y="{}" width="{}" height="{}" fill="url(#{})" fill-opacity="0.35"/>"#,
-        frame.x, frame.y, frame.w, frame.h, gradient_id
+        r#"<text x="{}" y="{}" text-anchor="end" font-size="13" font-weight="bold" fill="{}">{}</text>"#,
+        x + width - 5,
+        y + 20,
+        signal_color,
+        signal_text
     ));
 
-    if series.points.len() > 1 {
+    let outer = ChartFrame::new(span, x, y, width, height, 0.0, 1.0);
+    let strip_gap = 4;
+    let strip_h = (outer.h - strip_gap) / 2;
+    for (row, name, points, trends, color) in [
+        (0, "CCC", &data.ccc, &data.ccc_trends, "red"),
+        (1, "BB", &data.bb, &data.bb_trends, "black"),
+    ] {
+        let (lo, hi) = data_bounds(points);
+        let pad = ((hi - lo) * 0.08).max(0.05);
+        let frame = ChartFrame {
+            y: outer.y + row * (strip_h + strip_gap),
+            h: strip_h,
+            min: lo - pad,
+            max: hi + pad,
+            ..outer
+        };
+
+        let clip_id = format!("cqClip_{}_{}_{}", x, y, row);
         svg.push_str(&format!(
-            r#"<path d="{}" fill="none" stroke="black" stroke-width="2"/>"#,
-            frame.polyline(&series.points)
+            r#"<defs><clipPath id="{}"><rect x="{}" y="{}" width="{}" height="{}"/></clipPath></defs>"#,
+            clip_id, frame.x, frame.y, frame.w, frame.h
+        ));
+        let band_colors: Vec<&str> = trends
+            .iter()
+            .map(|t| match t {
+                LegTrend::WideningFast => "#ffbbbb",
+                LegTrend::Widening => "#ffeebb",
+                LegTrend::Steady => "#e4ffe4",
+            })
+            .collect();
+        draw_bands(&mut svg, &frame, points, &band_colors, &clip_id);
+
+        if points.len() > 1 {
+            svg.push_str(&format!(
+                r#"<path d="{}" fill="none" stroke="{}" stroke-width="2" clip-path="url(#{})"/>"#,
+                frame.polyline(points),
+                color,
+                clip_id
+            ));
+        }
+        svg.push_str(&format!(
+            r#"<rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="black" stroke-width="1"/>"#,
+            frame.x, frame.y, frame.w, frame.h
+        ));
+        // Min/max labels, with the strip's name between them on the axis.
+        svg.push_str(&format!(
+            r#"<text x="{lx}" y="{ty}" text-anchor="end" font-size="10" fill="black">{hi:.1}%</text><text x="{lx}" y="{my}" text-anchor="end" font-size="11" font-weight="bold" fill="black">{name}</text><text x="{lx}" y="{by}" text-anchor="end" font-size="10" fill="black">{lo:.1}%</text>"#,
+            lx = frame.x - 3,
+            ty = frame.y + 9,
+            my = frame.y + frame.h / 2 + 4,
+            by = frame.bottom(),
+            name = name,
+            hi = hi,
+            lo = lo,
         ));
     }
 
-    svg.push_str(&frame.axis_labels(3, |v| format!("{:.0}", v)));
-
-    // The frame is padded to contain both drawdown levels, so both always render.
-    for (threshold, color) in [(threshold_7, "green"), (threshold_20, "red")] {
-        svg.push_str(&frame.threshold_line(threshold, color));
+    // Footer row: each leg's level and lookback change, both left-anchored
+    // (resvg under-measured the bold right-anchored version, which overran
+    // the panel edge).
+    let pct = |c: Option<f64>| {
+        c.map(|c| format!("{:+.0}%", c * 100.0))
+            .unwrap_or_else(|| "n/a".to_string())
+    };
+    let footer_y = y + height - 6;
+    for (col, name, last, change) in [
+        (0, "CCC", ccc_last, data.ccc_change),
+        (1, "BB", bb_last, data.bb_change),
+    ] {
+        svg.push_str(&format!(
+            r#"<text x="{}" y="{}" text-anchor="start" font-size="12" font-weight="bold" fill="black">{} {:.2}% (60d {})</text>"#,
+            x + 5 + col * (width / 2),
+            footer_y,
+            name,
+            last.value,
+            pct(change)
+        ));
     }
-
-    // Chart area border (drawn last so it sits on top)
-    svg.push_str(&format!(
-        r#"<rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="black" stroke-width="1"/>"#,
-        frame.x, frame.y, frame.w, frame.h
-    ));
 
     svg
+}
+
+/// Full-height background bands, one colour per sample of `points` (which
+/// supplies the dates); runs of the same colour are merged into a single rect.
+fn draw_bands(
+    svg: &mut String,
+    frame: &ChartFrame,
+    points: &[DataPoint],
+    colors: &[&str],
+    clip_id: &str,
+) {
+    let n = colors.len().min(points.len());
+    if n < 2 {
+        return;
+    }
+    let mut start = 0;
+    for i in 1..=n {
+        if i == n || colors[i] != colors[start] {
+            let bx = frame.px(&points[start].date);
+            let end = if i < n { i } else { n - 1 };
+            let bw = (frame.px(&points[end].date) - bx).max(1);
+            svg.push_str(&format!(
+                r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{}" clip-path="url(#{})"/>"#,
+                bx, frame.y, bw, frame.h, colors[start], clip_id
+            ));
+            start = i;
+        }
+    }
 }
 
 fn generate_credit_spread_chart(
@@ -639,6 +900,7 @@ fn generate_credit_spread_chart(
     y: i32,
     width: i32,
     height: i32,
+    span: TimeSpan,
 ) -> String {
     let mut svg = String::new();
 
@@ -676,6 +938,7 @@ fn generate_credit_spread_chart(
     // Pad the range so both regime thresholds stay on screen.
     let (data_min, data_max) = data_bounds(&series.points);
     let frame = ChartFrame::new(
+        span,
         x,
         y,
         width,
@@ -713,14 +976,16 @@ fn generate_credit_spread_chart(
 }
 
 fn generate_yield_curve_chart(
-    series: &SeriesData,
-    signals: &[SteepeningType],
-    steepening: &SteepeningType,
+    fred: &FredData,
     x: i32,
     y: i32,
     width: i32,
     height: i32,
+    span: TimeSpan,
 ) -> String {
+    let series = &fred.yield_curve;
+    let signals = &fred.yield_curve_signals;
+    let steepening = &fred.yield_curve_steepening;
     let mut svg = String::new();
 
     // Chart border
@@ -754,7 +1019,15 @@ fn generate_yield_curve_chart(
 
     // Pad the range so it always spans zero and the inversion line is meaningful.
     let (data_min, data_max) = data_bounds(&series.points);
-    let frame = ChartFrame::new(x, y, width, height, data_min.min(-0.1), data_max.max(0.5));
+    let frame = ChartFrame::new(
+        span,
+        x,
+        y,
+        width,
+        height,
+        data_min.min(-0.1),
+        data_max.max(0.5),
+    );
 
     let num_points = series.points.len();
 
@@ -775,35 +1048,10 @@ fn generate_yield_curve_chart(
         SteepeningType::Stable => "#ccffcc",
     };
 
-    if num_points > 1 {
-        let mut band_start = 0usize;
-        let mut band_sig = signals.first().unwrap_or(&SteepeningType::Stable);
-
-        let px = |i: usize| -> i32 { frame.px(i, num_points) };
-
-        for i in 1..=num_points {
-            let cur_sig = if i < num_points {
-                signals.get(i).unwrap_or(&SteepeningType::Stable)
-            } else {
-                // sentinel: force flush
-                &SteepeningType::BullSteepening
-            };
-
-            let flush = i == num_points
-                || std::mem::discriminant(cur_sig) != std::mem::discriminant(band_sig);
-            if flush {
-                let bx = px(band_start);
-                let bx2 = px(if i < num_points { i } else { num_points - 1 });
-                let bw = (bx2 - bx).max(1);
-                svg.push_str(&format!(
-                    r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{}" clip-path="url(#{})"/>"#,
-                    bx, frame.y, bw, frame.h, signal_color(band_sig), clip_id
-                ));
-                band_start = i;
-                band_sig = cur_sig;
-            }
-        }
-    }
+    let band_colors: Vec<&str> = (0..num_points)
+        .map(|i| signal_color(signals.get(i).unwrap_or(&SteepeningType::Stable)))
+        .collect();
+    draw_bands(&mut svg, &frame, &series.points, &band_colors, &clip_id);
 
     // ── Spread level line ─────────────────────────────────────────────────────
     if num_points > 1 {
@@ -847,7 +1095,16 @@ fn generate_yield_curve_chart(
 /// plotting helper re-derived a tighter range from the data alone, so the
 /// dashed threshold lines were drawn at a different scale than the curve they
 /// were meant to annotate.
+/// The calendar window every panel shares as its x axis, so the same date
+/// sits at the same horizontal position in all four charts.
+#[derive(Debug, Clone, Copy)]
+struct TimeSpan {
+    start: NaiveDate,
+    end: NaiveDate,
+}
+
 struct ChartFrame {
+    span: TimeSpan,
     x: i32,
     y: i32,
     w: i32,
@@ -859,8 +1116,17 @@ struct ChartFrame {
 impl ChartFrame {
     /// `panel_*` is the outer bordered box; the plot area is inset to leave
     /// room for the title row and the y-axis labels.
-    fn new(panel_x: i32, panel_y: i32, panel_w: i32, panel_h: i32, min: f64, max: f64) -> Self {
+    fn new(
+        span: TimeSpan,
+        panel_x: i32,
+        panel_y: i32,
+        panel_w: i32,
+        panel_h: i32,
+        min: f64,
+        max: f64,
+    ) -> Self {
         Self {
+            span,
             x: panel_x + 40,
             y: panel_y + 35,
             w: panel_w - 50,
@@ -878,9 +1144,15 @@ impl ChartFrame {
         self.y + self.h
     }
 
-    /// Horizontal position of sample `i` of `n`.
-    fn px(&self, i: usize, n: usize) -> i32 {
-        self.x + (self.w * i as i32) / n.saturating_sub(1).max(1) as i32
+    /// Horizontal position of a `YYYY-MM-DD` date within the shared span.
+    /// Dates outside it are clamped to the edges.
+    fn px(&self, date: &str) -> i32 {
+        let total = (self.span.end - self.span.start).num_days().max(1) as f64;
+        let frac = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .map(|d| (d - self.span.start).num_days() as f64 / total)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        self.x + (frac * self.w as f64).round() as i32
     }
 
     /// Vertical position of `value` (higher values sit nearer the top).
@@ -901,7 +1173,7 @@ impl ChartFrame {
             path.push_str(&format!(
                 "{} {} {}",
                 cmd,
-                self.px(i, points.len()),
+                self.px(&point.date),
                 self.py(point.value)
             ));
         }
@@ -970,19 +1242,122 @@ fn draw_area_series(svg: &mut String, points: &[DataPoint], frame: &ChartFrame, 
         return;
     }
 
-    let mut path = format!("M {} {}", frame.x, frame.bottom());
-    for (i, point) in points.iter().enumerate() {
+    let first_x = frame.px(&points[0].date);
+    let last_x = frame.px(&points[points.len() - 1].date);
+    let mut path = format!("M {} {}", first_x, frame.bottom());
+    for point in points {
         path.push_str(&format!(
             " L {} {}",
-            frame.px(i, points.len()),
+            frame.px(&point.date),
             frame.py(point.value)
         ));
     }
-    path.push_str(&format!(" L {} {} Z", frame.x + frame.w, frame.bottom()));
+    path.push_str(&format!(" L {} {} Z", last_x, frame.bottom()));
 
     svg.push_str(&format!(
         r#"<path d="{}" fill="{}" fill-opacity="0.3" stroke="black" stroke-width="1"/>"#,
         path, fill
     ));
     svg.push_str(&frame.axis_labels(5, |v| format!("{:.1}", v)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn series(start: &str, values: &[f64]) -> Vec<DataPoint> {
+        let start = NaiveDate::parse_from_str(start, "%Y-%m-%d").unwrap();
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| DataPoint {
+                date: (start + chrono::Duration::days(i as i64))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+                value,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn leg_change_thresholds() {
+        assert_eq!(classify_leg_change(None), LegTrend::Steady);
+        assert_eq!(classify_leg_change(Some(-0.3)), LegTrend::Steady);
+        assert_eq!(classify_leg_change(Some(0.099)), LegTrend::Steady);
+        assert_eq!(classify_leg_change(Some(0.10)), LegTrend::Widening);
+        assert_eq!(classify_leg_change(Some(0.20)), LegTrend::WideningFast);
+    }
+
+    #[test]
+    fn credit_quality_classifies_each_leg_separately() {
+        // CCC jumps 25% after the lookback; BB stays flat.
+        let n = LEG_LOOKBACK_OBS + 5;
+        let ccc: Vec<f64> = (0..n)
+            .map(|i| if i < LEG_LOOKBACK_OBS { 8.0 } else { 10.0 })
+            .collect();
+        let ccc = series("2026-01-01", &ccc);
+        let bb = series("2026-01-01", &vec![2.0; n]);
+        let start = NaiveDate::parse_from_str("2026-01-01", "%Y-%m-%d").unwrap();
+
+        let data = build_credit_quality(&ccc, &bb, start);
+        assert_eq!(data.ccc.len(), n);
+        assert_eq!(data.ccc_trends.len(), n);
+        assert_eq!(data.bb_trends.len(), n);
+        // No full lookback yet: steady.
+        assert_eq!(data.ccc_trends[0], LegTrend::Steady);
+        assert_eq!(data.ccc_trends[n - 1], LegTrend::WideningFast);
+        assert_eq!(data.bb_trends[n - 1], LegTrend::Steady);
+        assert!((data.ccc_change.unwrap() - 0.25).abs() < 1e-9);
+        assert_eq!(data.bb_change, Some(0.0));
+    }
+
+    #[test]
+    fn credit_quality_windows_after_computing_change() {
+        let n = LEG_LOOKBACK_OBS + 10;
+        let ccc = series("2026-01-01", &vec![8.0; n]);
+        let bb = series("2026-01-01", &vec![2.0; n]);
+        // Window starts after the warm-up, but changes are still available.
+        let start = NaiveDate::parse_from_str(&ccc[LEG_LOOKBACK_OBS].date, "%Y-%m-%d").unwrap();
+        let data = build_credit_quality(&ccc, &bb, start);
+        assert_eq!(data.ccc.len(), 10);
+        assert_eq!(data.ccc_change, Some(0.0));
+    }
+
+    #[test]
+    fn join_drops_dates_missing_from_either_series() {
+        let a = series("2026-01-01", &[1.0, 2.0, 3.0]);
+        let mut b = series("2026-01-01", &[10.0, 20.0, 30.0]);
+        b.remove(1);
+        let joined = join_on_date(&a, &b);
+        assert_eq!(joined.len(), 2);
+        assert_eq!(joined[1].0.value, 3.0);
+        assert_eq!(joined[1].1.value, 30.0);
+        assert_eq!(latest_ratio(&a, &b), Some(0.1));
+    }
+
+    #[test]
+    fn drawdown_is_relative_to_window_high() {
+        let pts = series("2026-01-01", &[100.0, 120.0, 90.0]);
+        assert!((drawdown_from_high(&pts).unwrap() + 0.25).abs() < 1e-9);
+        assert_eq!(drawdown_from_high(&[]), None);
+    }
+
+    #[test]
+    fn credit_quality_chart_names_regime_from_both_legs() {
+        let n = LEG_LOOKBACK_OBS + 5;
+        let rising: Vec<f64> = (0..n).map(|i| 2.0 + i as f64 * 0.05).collect();
+        let data = build_credit_quality(
+            &series("2026-01-01", &rising),
+            &series("2026-01-01", &rising),
+            NaiveDate::parse_from_str("2026-01-01", "%Y-%m-%d").unwrap(),
+        );
+        let span = TimeSpan {
+            start: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            end: NaiveDate::from_ymd_opt(2026, 3, 6).unwrap(),
+        };
+        let svg = generate_credit_quality_chart(&data, 10, 35, 380, 200, span);
+        assert!(svg.contains("Both Widening"));
+        // One clip path per strip, with distinct ids.
+        assert!(svg.contains("cqClip_10_35_0") && svg.contains("cqClip_10_35_1"));
+    }
 }
