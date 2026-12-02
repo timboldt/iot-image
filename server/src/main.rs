@@ -149,7 +149,7 @@ fn render_or_test_pattern(svg: SvgResult, display: &DisplayProfile) -> bitmap::E
 
 fn error_svg(e: impl Display, display: &DisplayProfile) -> String {
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}">
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}">
             <text x="{x}" y="{y}" text-anchor="middle" font-size="{size}">Error: {e}</text>
         </svg>"#,
         w = display.width,

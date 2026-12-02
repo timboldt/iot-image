@@ -20,12 +20,6 @@ pub struct KalmanState {
     pub timestamp: DateTime<Utc>,
     pub weight_lbs: f64,
     pub velocity_lbs_per_day: f64,
-    /// P[0][0]: variance of weight estimate
-    pub weight_variance: f64,
-    /// P[0][1]: covariance between weight and velocity
-    pub weight_velocity_covariance: f64,
-    /// P[1][1]: variance of velocity estimate
-    pub velocity_variance: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -38,7 +32,6 @@ pub struct ProjectionPoint {
 pub struct DecayProjection {
     pub lookback_days: i64,
     pub points: Vec<ProjectionPoint>,
-    pub stall_point: Option<ProjectionPoint>,
     pub stall_weight: Option<f64>,
     pub color: String,
 }
@@ -47,7 +40,6 @@ pub struct DecayProjection {
 pub struct WeightData {
     pub raw_readings: Vec<WeightReading>,
     pub kalman_states: Vec<KalmanState>,
-    pub linear_projection: Vec<ProjectionPoint>,
     pub decay_projections: Vec<DecayProjection>,
     pub today: DateTime<Utc>,
 }
@@ -127,9 +119,6 @@ pub fn process_weight_data(readings: &[WeightReading]) -> Vec<KalmanState> {
         timestamp: readings[0].timestamp,
         weight_lbs: filter.position(),
         velocity_lbs_per_day: filter.velocity(),
-        weight_variance: filter.position_variance(),
-        weight_velocity_covariance: filter.position_velocity_covariance(),
-        velocity_variance: filter.velocity_variance(),
     });
 
     // Process subsequent readings
@@ -143,9 +132,6 @@ pub fn process_weight_data(readings: &[WeightReading]) -> Vec<KalmanState> {
             timestamp: readings[i].timestamp,
             weight_lbs: filter.position(),
             velocity_lbs_per_day: filter.velocity(),
-            weight_variance: filter.position_variance(),
-            weight_velocity_covariance: filter.position_velocity_covariance(),
-            velocity_variance: filter.velocity_variance(),
         });
     }
 
@@ -155,25 +141,6 @@ pub fn process_weight_data(readings: &[WeightReading]) -> Vec<KalmanState> {
 // ============================================================================
 // Layer 2: Data Processing - Projections
 // ============================================================================
-
-pub fn calculate_linear_projection(
-    last_state: &KalmanState,
-    days_ahead: i64,
-) -> Vec<ProjectionPoint> {
-    let mut projection = Vec::new();
-
-    for day in 0..=days_ahead {
-        let timestamp = last_state.timestamp + Duration::days(day);
-        let weight_lbs = last_state.weight_lbs + last_state.velocity_lbs_per_day * day as f64;
-
-        projection.push(ProjectionPoint {
-            timestamp,
-            weight_lbs,
-        });
-    }
-
-    projection
-}
 
 pub fn calculate_decay_projection(
     last_state: &KalmanState,
@@ -189,8 +156,8 @@ pub fn calculate_decay_projection(
     // v₀ is the average weight-loss rate over the lookback window, computed as a
     // linear regression slope of Kalman weight estimates over that period. This
     // makes each line semantically distinct: the 30-day line reflects the recent
-    // pace, the 90-day line the medium-term trend, and the 180-day line the
-    // longer-term trend. They diverge whenever short- and long-term rates differ.
+    // pace, the 90-day line the medium-term trend, and the 180- and 365-day lines
+    // the longer-term trend. They diverge whenever short- and long-term rates differ.
     let lookback_date = last_state.timestamp - Duration::days(lookback_days);
     let recent_states: Vec<_> = kalman_states
         .iter()
@@ -301,8 +268,10 @@ pub fn calculate_decay_projection(
 // Layer 2: Data Processing - Main Fetch Function
 // ============================================================================
 
-// Configuration for decay projections: (lookback_days, color)
-const DECAY_CONFIGS: &[(i64, &str)] = &[(180, "blue"), (90, "green"), (30, "red")];
+// Configuration for decay projections: (lookback_days, color). Orange is not a
+// panel colour, so the device dithers it from red and yellow; panel yellow was
+// too faint on white.
+const DECAY_CONFIGS: &[(i64, &str)] = &[(365, "blue"), (180, "green"), (90, "orange"), (30, "red")];
 
 pub async fn fetch_weight_data(csv_path: &Path) -> Result<WeightData, Box<dyn Error>> {
     // Read CSV
@@ -324,18 +293,14 @@ pub async fn fetch_weight_data(csv_path: &Path) -> Result<WeightData, Box<dyn Er
     };
     let today = Utc::now();
 
-    // Calculate projections
-    let linear_projection = calculate_linear_projection(last_state, 90);
-
     // Calculate all decay projections
     let mut decay_projections = Vec::new();
     for &(lookback_days, color) in DECAY_CONFIGS {
-        let (points, stall_point, stall_weight) =
+        let (points, _stall_point, stall_weight) =
             calculate_decay_projection(last_state, &kalman_states, 90, lookback_days);
         decay_projections.push(DecayProjection {
             lookback_days,
             points,
-            stall_point,
             stall_weight,
             color: color.to_string(),
         });
@@ -344,7 +309,6 @@ pub async fn fetch_weight_data(csv_path: &Path) -> Result<WeightData, Box<dyn Er
     Ok(WeightData {
         raw_readings,
         kalman_states,
-        linear_projection,
         decay_projections,
         today,
     })
@@ -353,6 +317,9 @@ pub async fn fetch_weight_data(csv_path: &Path) -> Result<WeightData, Box<dyn Er
 // ============================================================================
 // Layer 3: SVG Generation - Forecast Chart
 // ============================================================================
+
+/// How much history the forecast chart shows before today.
+const FORECAST_HISTORY_DAYS: i64 = 365;
 
 pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> String {
     // Chart dimensions
@@ -365,8 +332,8 @@ pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
     let chart_width = width - margin_left - margin_right;
     let chart_height = height - margin_top - margin_bottom;
 
-    // Date range: -90 to +90 days from today
-    let days_back = 90;
+    // Date range: FORECAST_HISTORY_DAYS of history, then the 90-day forecast
+    let days_back = FORECAST_HISTORY_DAYS;
     let days_forward = 90;
     let x_min = -days_back as f64;
     let x_max = days_forward as f64;
@@ -375,14 +342,13 @@ pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
     let mut y_min = f64::MAX;
     let mut y_max = f64::MIN;
 
+    // Only readings inside the window, so old history cannot stretch the scale.
+    let window_start = data.today - Duration::days(days_back);
     for reading in &data.raw_readings {
-        y_min = y_min.min(reading.weight_lbs);
-        y_max = y_max.max(reading.weight_lbs);
-    }
-
-    for point in &data.linear_projection {
-        y_min = y_min.min(point.weight_lbs);
-        y_max = y_max.max(point.weight_lbs);
+        if reading.timestamp >= window_start {
+            y_min = y_min.min(reading.weight_lbs);
+            y_max = y_max.max(reading.weight_lbs);
+        }
     }
 
     for projection in &data.decay_projections {
@@ -408,42 +374,10 @@ pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
         margin_top as f64 + (y_max - weight) / (y_max - y_min) * chart_height as f64
     };
 
-    // ±1 stddev band using Kalman covariance.
-    // Past: per-point sqrt(P[0][0]) reflects how certain the filter is at each step.
-    // Future: propagate the last state's covariance forward in time via
-    //   Var(W(t)) = P00 + 2t·P01 + t²·P11  (linear Kalman predict step).
-    let mut ci_upper: Vec<(f64, f64)> = Vec::new();
-    let mut ci_lower: Vec<(f64, f64)> = Vec::new();
-
-    for state in &data.kalman_states {
-        let days = days_from_today(state.timestamp);
-        if days >= x_min && days <= 0.0 {
-            let half_width = state.weight_variance.sqrt();
-            ci_upper.push((x_to_pixel(days), y_to_pixel(state.weight_lbs + half_width)));
-            ci_lower.push((x_to_pixel(days), y_to_pixel(state.weight_lbs - half_width)));
-        }
-    }
-
-    if let Some(last) = data.kalman_states.last() {
-        let p00 = last.weight_variance;
-        let p01 = last.weight_velocity_covariance;
-        let p11 = last.velocity_variance;
-        for point in &data.linear_projection {
-            let days = days_from_today(point.timestamp);
-            if days > 0.0 && days <= x_max {
-                let t = days;
-                let propagated_var = (p00 + 2.0 * t * p01 + t * t * p11).max(0.0);
-                let half_width = propagated_var.sqrt();
-                ci_upper.push((x_to_pixel(days), y_to_pixel(point.weight_lbs + half_width)));
-                ci_lower.push((x_to_pixel(days), y_to_pixel(point.weight_lbs - half_width)));
-            }
-        }
-    }
-
     // Start building SVG
     let mut svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="0 0 {} {}">"#,
-        width, height, width, height
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}">"#,
+        width, height
     );
 
     // Define gradient for battery bar
@@ -484,7 +418,11 @@ pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
     }
 
     // Draw grid lines
-    let grid_days: Vec<i64> = (-90..=90).step_by(30).collect();
+    // Gridlines every 60 days, counted from today so one always lands on today.
+    let grid_step = 60;
+    let grid_days: Vec<i64> = (-days_back / grid_step..=days_forward / grid_step)
+        .map(|i| i * grid_step)
+        .collect();
     for &days in &grid_days {
         let x = x_to_pixel(days as f64);
         svg.push_str(&format!(
@@ -553,27 +491,6 @@ pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
         y_val += y_step;
     }
 
-    // Confidence interval area (translucent pink)
-    if ci_upper.len() >= 2 && ci_lower.len() >= 2 {
-        let mut ci_path = String::new();
-        for (i, (x, y)) in ci_upper.iter().enumerate() {
-            if i == 0 {
-                ci_path.push_str(&format!("M{},{}", x, y));
-            } else {
-                ci_path.push_str(&format!(" L{},{}", x, y));
-            }
-        }
-        for (x, y) in ci_lower.iter().rev() {
-            ci_path.push_str(&format!(" L{},{}", x, y));
-        }
-        ci_path.push_str(" Z");
-
-        svg.push_str(&format!(
-            r##"<path d="{}" fill="#ff69b4" opacity="0.25" stroke="none"/>"##,
-            ci_path
-        ));
-    }
-
     // Raw readings scatter (light gray circles)
     for reading in &data.raw_readings {
         let days = days_from_today(reading.timestamp);
@@ -609,40 +526,18 @@ pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
         }
     }
 
-    // Linear projection (black dashed)
-    if !data.linear_projection.is_empty() {
-        let mut path = String::from("M");
-        for (i, point) in data.linear_projection.iter().enumerate() {
-            let days = days_from_today(point.timestamp);
-            let x = x_to_pixel(days);
-            let y = y_to_pixel(point.weight_lbs);
-
-            if i == 0 {
-                path.push_str(&format!("{},{}", x, y));
-            } else {
-                path.push_str(&format!(" L{},{}", x, y));
-            }
-        }
-        svg.push_str(&format!(
-            r#"<path d="{}" stroke="black" stroke-width="2" stroke-dasharray="5,3" fill="none"/>"#,
-            path
-        ));
-    }
-
-    // Kalman filtered line (black bold)
+    // Kalman trend line (black bold)
     if !data.kalman_states.is_empty() {
-        let mut path = String::from("M");
-        for (i, state) in data.kalman_states.iter().enumerate() {
+        // Start the path at the first state inside the window, not at the
+        // first state overall, which is usually off the left edge.
+        let mut path = String::new();
+        for state in &data.kalman_states {
             let days = days_from_today(state.timestamp);
             if days >= x_min && days <= x_max {
                 let x = x_to_pixel(days);
                 let y = y_to_pixel(state.weight_lbs);
-
-                if i == 0 {
-                    path.push_str(&format!("{},{}", x, y));
-                } else {
-                    path.push_str(&format!(" L{},{}", x, y));
-                }
+                let cmd = if path.is_empty() { "M" } else { " L" };
+                path.push_str(&format!("{}{},{}", cmd, x, y));
             }
         }
         svg.push_str(&format!(
@@ -651,26 +546,12 @@ pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
         ));
     }
 
-    // Stall point markers
-    for projection in &data.decay_projections {
-        if let Some(stall) = &projection.stall_point {
-            let days = days_from_today(stall.timestamp);
-            let x = x_to_pixel(days);
-            let y = y_to_pixel(stall.weight_lbs);
-
-            svg.push_str(&format!(
-                r#"<circle cx="{}" cy="{}" r="4" fill="{}"/>"#,
-                x, y, projection.color
-            ));
-        }
-    }
-
     // Legend
     let legend_x = width - margin_right - 180;
     let legend_y = margin_top + 10;
     let legend_spacing = 18;
 
-    // Legend: Kalman filtered
+    // Legend: Kalman trend
     svg.push_str(&format!(
         r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="black" stroke-width="2"/>"#,
         legend_x,
@@ -679,37 +560,14 @@ pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
         legend_y
     ));
     svg.push_str(&format!(
-        r#"<text x="{}" y="{}" font-size="11" fill="black">Kalman Filtered</text>"#,
+        r#"<text x="{}" y="{}" font-size="11" fill="black">Kalman Trend</text>"#,
         legend_x + 25,
         legend_y + 4
     ));
 
-    // Legend: Linear projection
-    svg.push_str(&format!(
-        r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="blue" stroke-width="2" stroke-dasharray="5,3"/>"#,
-        legend_x, legend_y + legend_spacing, legend_x + 20, legend_y + legend_spacing
-    ));
-    svg.push_str(&format!(
-        r#"<text x="{}" y="{}" font-size="11" fill="black">Linear Projection</text>"#,
-        legend_x + 25,
-        legend_y + legend_spacing + 4
-    ));
-
-    // Legend: 95% confidence interval
-    svg.push_str(&format!(
-        r##"<rect x="{}" y="{}" width="20" height="8" fill="#ff69b4" opacity="0.25"/>"##,
-        legend_x,
-        legend_y + 2 * legend_spacing - 6
-    ));
-    svg.push_str(&format!(
-        r#"<text x="{}" y="{}" font-size="11" fill="black">±1σ Uncertainty Band</text>"#,
-        legend_x + 25,
-        legend_y + 2 * legend_spacing + 4
-    ));
-
     // Legend: Decay projections
     for (i, projection) in data.decay_projections.iter().enumerate() {
-        let y = legend_y + ((i + 3) * legend_spacing as usize) as i32;
+        let y = legend_y + ((i + 1) * legend_spacing as usize) as i32;
         svg.push_str(&format!(
             r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{}" stroke-width="2"/>"#,
             legend_x,
@@ -751,6 +609,9 @@ pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
 // Layer 3: SVG Generation - Velocity Chart
 // ============================================================================
 
+/// How far back the velocity chart reaches (about two years).
+const VELOCITY_LOOKBACK_DAYS: i64 = 730;
+
 pub fn generate_velocity_svg(data: &WeightData, battery_pct: Option<u8>) -> String {
     // Chart dimensions
     let width = 800;
@@ -767,11 +628,11 @@ pub fn generate_velocity_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
     let bottom_height = total_chart_height - top_height - gap; // 40% for velocity
     let chart_width = width - margin_left - margin_right;
 
-    // Date range: past 180 days
-    let x_min = data.today - Duration::days(180);
-    let total_days = 180.0;
+    // Date range: the past VELOCITY_LOOKBACK_DAYS
+    let x_min = data.today - Duration::days(VELOCITY_LOOKBACK_DAYS);
+    let total_days = VELOCITY_LOOKBACK_DAYS as f64;
 
-    // Top panel Y-axis: weight range (only for past 180 days)
+    // Top panel Y-axis: weight range (only within the lookback window)
     let mut weight_min = f64::MAX;
     let mut weight_max = f64::MIN;
     for reading in &data.raw_readings {
@@ -811,8 +672,8 @@ pub fn generate_velocity_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
 
     // Start building SVG
     let mut svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="0 0 {} {}">"#,
-        width, height, width, height
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}">"#,
+        width, height
     );
 
     // Define gradient for battery bar
@@ -982,43 +843,7 @@ pub fn generate_velocity_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
 
     // ===== TOP PANEL: Weight Chart =====
 
-    // Confidence interval area (translucent pink, past 180 days only).
-    // Uses per-point Kalman weight variance: sqrt(P[0][0]) narrows as the filter converges.
-    if !data.kalman_states.is_empty() {
-        let mut upper_path = String::new();
-        let mut lower_points: Vec<(f64, f64)> = Vec::new();
-        let mut first = true;
-
-        for state in data.kalman_states.iter() {
-            if state.timestamp >= x_min {
-                let x = x_to_pixel(state.timestamp);
-                let half_width = 1.96 * state.weight_variance.sqrt();
-                let y_upper = weight_to_pixel(state.weight_lbs + half_width);
-                let y_lower = weight_to_pixel(state.weight_lbs - half_width);
-
-                if first {
-                    upper_path.push_str(&format!("M{},{}", x, y_upper));
-                    first = false;
-                } else {
-                    upper_path.push_str(&format!(" L{},{}", x, y_upper));
-                }
-                lower_points.push((x, y_lower));
-            }
-        }
-
-        if !upper_path.is_empty() && !lower_points.is_empty() {
-            for (x, y) in lower_points.iter().rev() {
-                upper_path.push_str(&format!(" L{},{}", x, y));
-            }
-            upper_path.push_str(" Z");
-            svg.push_str(&format!(
-                r##"<path d="{}" fill="#ff69b4" opacity="0.25" stroke="none"/>"##,
-                upper_path
-            ));
-        }
-    }
-
-    // Draw actual weight readings as gray dots (past 180 days only)
+    // Draw actual weight readings as gray dots (lookback window only)
     for reading in &data.raw_readings {
         if reading.timestamp >= x_min {
             let x = x_to_pixel(reading.timestamp);
@@ -1030,7 +855,7 @@ pub fn generate_velocity_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
         }
     }
 
-    // Draw Kalman filtered line (blue solid, past 180 days only)
+    // Draw Kalman filtered line (blue solid, lookback window only)
     if !data.kalman_states.is_empty() {
         let mut path = String::new();
         let mut first = true;
@@ -1074,19 +899,9 @@ pub fn generate_velocity_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
         margin_top + 30
     ));
     svg.push_str(&format!(
-        r#"<text x="{}" y="{}" font-size="11" fill="black">Kalman Trend (Denoised)</text>"#,
+        r#"<text x="{}" y="{}" font-size="11" fill="black">Kalman Trend</text>"#,
         width - margin_right - 172,
         margin_top + 34
-    ));
-    svg.push_str(&format!(
-        r##"<rect x="{}" y="{}" width="20" height="8" fill="#ff69b4" opacity="0.25"/>"##,
-        width - margin_right - 200,
-        margin_top + 41
-    ));
-    svg.push_str(&format!(
-        r#"<text x="{}" y="{}" font-size="11" fill="black">95% Confidence Interval</text>"#,
-        width - margin_right - 172,
-        margin_top + 48
     ));
 
     // ===== BOTTOM PANEL: Velocity Chart =====
@@ -1101,7 +916,7 @@ pub fn generate_velocity_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
         zero_y
     ));
 
-    // Area chart (velocity curve with red fill, past 180 days only, clipped at +/-2)
+    // Area chart (velocity curve with red fill, lookback window only, clipped at +/-2)
     if !data.kalman_states.is_empty() {
         let mut area_path = String::new();
         let mut line_path = String::new();
@@ -1161,9 +976,6 @@ mod tests {
             timestamp: now,
             weight_lbs: 200.0,
             velocity_lbs_per_day: -1.0, // Losing 1 lb per day
-            weight_variance: 1.0,
-            weight_velocity_covariance: 0.0,
-            velocity_variance: 1.0,
         };
 
         // Create states showing velocity slowing down, with weights consistent
@@ -1179,9 +991,6 @@ mod tests {
                 timestamp: t,
                 weight_lbs: 200.0 + days_ago as f64, // linear -1.0 lb/day trend
                 velocity_lbs_per_day: v,
-                weight_variance: 1.0,
-                weight_velocity_covariance: 0.0,
-                velocity_variance: 1.0,
             });
         }
 
@@ -1207,9 +1016,6 @@ mod tests {
             timestamp: now,
             weight_lbs: 200.0,
             velocity_lbs_per_day: -1.0,
-            weight_variance: 1.0,
-            weight_velocity_covariance: 0.0,
-            velocity_variance: 1.0,
         };
 
         // Speeding up (accelerating): v goes from -0.5 to -1.0 => acceleration = -0.05.
@@ -1223,9 +1029,6 @@ mod tests {
                 timestamp: t,
                 weight_lbs: 200.0 + days_ago as f64, // linear -1.0 lb/day trend
                 velocity_lbs_per_day: v,
-                weight_variance: 1.0,
-                weight_velocity_covariance: 0.0,
-                velocity_variance: 1.0,
             });
         }
 

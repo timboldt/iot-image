@@ -801,7 +801,7 @@ pub fn generate_weather_week_svg(
 ) -> String {
     let days = &weather.daily[..weather.daily.len().min(WEEK_DAYS)];
     if days.is_empty() {
-        return r#"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="480">
+        return r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
     <text x="400" y="240" text-anchor="middle" font-size="20">Error: weather.daily is empty</text>
 </svg>"#
             .to_string();
@@ -825,9 +825,7 @@ pub fn generate_weather_week_svg(
     let x_at =
         |t: f32| inner_x + inner_w * ((t - scale_lo) / (scale_hi - scale_lo).max(f32::EPSILON));
 
-    let mut svg = String::from(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="480" viewBox="0 0 800 480">"#,
-    );
+    let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">"#);
     svg.push('\n');
     svg.push_str(&format!(
         concat!(
@@ -1141,7 +1139,7 @@ pub fn generate_weather_svg(
     geocoder: &ReverseGeocoder,
 ) -> String {
     if weather.daily.is_empty() {
-        return r#"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="480">
+        return r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
     <text x="400" y="240" text-anchor="middle" font-size="20">Error: weather.daily is empty</text>
 </svg>"#
             .to_string();
@@ -1151,9 +1149,7 @@ pub fn generate_weather_svg(
     let tz_offset =
         chrono::FixedOffset::east_opt(weather.timezone_offset).unwrap_or_else(|| chrono::Utc.fix());
 
-    let mut svg = String::from(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="480" viewBox="0 0 800 480">"#,
-    );
+    let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">"#);
     svg.push('\n');
 
     // Define gradients for bars
@@ -1608,9 +1604,7 @@ pub fn generate_weather_mini_svg(
     battery_pct: Option<u8>,
     geocoder: &ReverseGeocoder,
 ) -> String {
-    let mut svg = String::from(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="296" height="128" viewBox="0 0 296 128">"#,
-    );
+    let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 296 128">"#);
     svg.push('\n');
     svg.push_str(r#"  <rect width="296" height="128" fill="white"/>"#);
     svg.push('\n');
