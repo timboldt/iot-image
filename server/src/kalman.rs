@@ -68,16 +68,4 @@ impl KalmanFilter {
     pub fn velocity(&self) -> f64 {
         self.x[1]
     }
-
-    pub fn position_variance(&self) -> f64 {
-        self.p[0][0]
-    }
-
-    pub fn position_velocity_covariance(&self) -> f64 {
-        self.p[0][1]
-    }
-
-    pub fn velocity_variance(&self) -> f64 {
-        self.p[1][1]
-    }
 }
