@@ -42,6 +42,8 @@ pub struct WeightData {
     pub kalman_states: Vec<KalmanState>,
     pub decay_projections: Vec<DecayProjection>,
     pub today: DateTime<Utc>,
+    /// Where the readings came from, for the footer: "TrendWeight" or "CSV".
+    pub source: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -354,9 +356,11 @@ pub enum WeightSource {
 }
 
 pub async fn fetch_weight_data(source: WeightSource) -> Result<WeightData, Box<dyn Error>> {
-    let raw_readings = match source {
-        WeightSource::Csv(path) => read_weight_csv(&path)?,
-        WeightSource::TrendWeight { api_key } => fetch_trendweight_readings(&api_key).await?,
+    let (raw_readings, source) = match source {
+        WeightSource::Csv(path) => (read_weight_csv(&path)?, "CSV"),
+        WeightSource::TrendWeight { api_key } => {
+            (fetch_trendweight_readings(&api_key).await?, "TrendWeight")
+        }
     };
 
     if raw_readings.is_empty() {
@@ -393,7 +397,22 @@ pub async fn fetch_weight_data(source: WeightSource) -> Result<WeightData, Box<d
         kalman_states,
         decay_projections,
         today,
+        source,
     })
+}
+
+/// Footer text naming the data source and its newest reading, so a glance
+/// shows whether the chart is live (TrendWeight) or a stale CSV export.
+fn source_footer(data: &WeightData) -> String {
+    let last_reading = data.raw_readings.last().map_or("none".to_string(), |r| {
+        r.timestamp.format("%Y-%m-%d").to_string()
+    });
+    format!(
+        "{} · last reading {} · rendered {}",
+        data.source,
+        last_reading,
+        data.today.format("%Y-%m-%d %H:%M UTC")
+    )
 }
 
 // ============================================================================
@@ -674,13 +693,11 @@ pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
     }
 
     // Footer
-    let timestamp = Utc::now().format("%Y-%m-%d %H:%M UTC");
-
     svg.push_str(&format!(
         r#"<text x="{}" y="{}" text-anchor="middle" font-size="12" fill="black">{}</text>"#,
         width / 2,
         height - 10,
-        timestamp
+        source_footer(data)
     ));
 
     svg.push_str("</svg>");
@@ -1042,6 +1059,14 @@ pub fn generate_velocity_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
         }
     }
 
+    // Footer
+    svg.push_str(&format!(
+        r#"<text x="{}" y="{}" text-anchor="middle" font-size="12" fill="black">{}</text>"#,
+        width / 2,
+        height - 10,
+        source_footer(data)
+    ));
+
     svg.push_str("</svg>");
     svg
 }
@@ -1050,6 +1075,25 @@ pub fn generate_velocity_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn footer_names_source_and_newest_reading() {
+        let reading = |d| WeightReading {
+            timestamp: Utc.with_ymd_and_hms(2026, 11, d, 12, 0, 0).unwrap(),
+            weight_lbs: 200.0,
+        };
+        let data = WeightData {
+            raw_readings: vec![reading(29), reading(30)],
+            kalman_states: Vec::new(),
+            decay_projections: Vec::new(),
+            today: Utc.with_ymd_and_hms(2026, 12, 1, 14, 5, 0).unwrap(),
+            source: "TrendWeight",
+        };
+        assert_eq!(
+            source_footer(&data),
+            "TrendWeight · last reading 2026-11-30 · rendered 2026-12-01 14:05 UTC"
+        );
+    }
 
     #[test]
     fn trendweight_measurements_become_pound_readings() {
