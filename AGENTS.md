@@ -31,7 +31,7 @@ iot-image/
 │   ├── air_quality.rs # OpenWeatherMap air-pollution forecast -> US EPA AQI
 │   ├── stocks.rs      # Twelve Data candlesticks + 2x2 chart grid SVG
 │   ├── fred.rs        # FRED series, credit/rates leg analysis + "crash monitor" SVG
-│   ├── weight.rs      # CSV weight data, projections + forecast/velocity SVGs
+│   ├── weight.rs      # TrendWeight API / CSV weight data, projections + forecast/velocity SVGs
 │   ├── kalman.rs      # Constant-velocity Kalman filter (weight trend)
 │   ├── bitmap.rs      # SVG -> RGBA -> dithered EPBM bitmap
 │   └── svg_common.rs  # SVG snippets shared across the generators
@@ -58,7 +58,8 @@ cargo clippy --all-targets     # expected to be warning-free
 cargo test
 ```
 
-Running locally requires every API key, because all arguments are mandatory:
+Running locally requires the weather, stocks and FRED keys, which are mandatory
+(the weight sources are optional):
 
 ```bash
 cargo run -- \
@@ -67,6 +68,7 @@ cargo run -- \
   --stocks-api-key=KEY \
   --stock-symbols="BTC/USD,QQQ,IONQ,TSLA" \
   --fred-api-key=KEY \
+  --trendweight-keys="alice=sk-...,bob=sk-..." \
   --weight-data-dir=../data \
   --port=8080
 ```
@@ -95,7 +97,8 @@ Every endpoint is served in three forms, registered together by `register()` in
 Keep the `ENDPOINTS` list (startup banner) in step with the `register()` calls.
 
 Query parameters: `battery_pct`, `lat`/`lon` (weather, overriding the defaults),
-`user` (weight, selects `<dir>/<user>.csv`), `date`/`duration` (FRED).
+`user` (weight: the TrendWeight user of that name, else `<dir>/<user>.csv`;
+defaults to the first TrendWeight user), `date`/`duration` (FRED).
 
 Failures never return an HTTP error. A `.bin` request falls back to the colour-bar
 test pattern; an `/svg` request returns an SVG containing the error text, and a
@@ -143,6 +146,10 @@ A tri-colour bitmap is the same format using only 0, 1 and 4: 37,896 bytes.
   the US EPA scale computed in `air_quality.rs` from hourly concentrations
   (OpenWeatherMap's own 1-5 `aqi` is a different scale); a failed air-quality
   fetch drops the chip rather than failing the page.
+- Weight data comes from TrendWeight's `GET /api/v1/measurements` (one `sk-`
+  key per account, so per user). It reports kilograms; `weight.rs` converts to
+  pounds and drops TrendWeight's interpolated days, because the Kalman filter
+  does its own smoothing across gaps. TrendWeight's own trend values are unused.
 - `weather.rs` draws its meters with `GradientBar`; add new meters through it
   rather than emitting the rect/clipPath/rect trio by hand.
 - The weather "today" panel is 24 hours of hourly sparklines positioned through
