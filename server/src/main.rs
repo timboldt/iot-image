@@ -22,13 +22,13 @@ use serde::Deserialize;
 use std::fmt::Display;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use stocks::{fetch_stocks, generate_stocks_svg};
 use weather::{
     fetch_weather, generate_weather_mini_svg, generate_weather_svg, generate_weather_week_svg,
 };
-use weight::{fetch_weight_data, generate_forecast_svg, generate_velocity_svg};
+use weight::{fetch_weight_data, generate_forecast_svg, generate_velocity_svg, WeightSource};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Generate weather images for IoT devices")]
@@ -51,9 +51,14 @@ struct Args {
     /// FRED API key
     #[arg(long)]
     fred_api_key: String,
-    /// Directory containing weight data CSV files
+    /// Directory of weight CSVs, one per user (`<dir>/<user>.csv`), for users
+    /// without a TrendWeight key
     #[arg(long)]
-    weight_data_dir: String,
+    weight_data_dir: Option<String>,
+    /// TrendWeight API keys, one per user: "alice=sk-...,bob=sk-...". The first
+    /// user is the default when a request names none.
+    #[arg(long, default_value = "")]
+    trendweight_keys: String,
     /// HTTP server port
     #[arg(long, default_value = "8080")]
     port: u16,
@@ -66,7 +71,9 @@ struct AppState {
     stocks_api_key: String,
     stock_symbols: String,
     fred_api_key: String,
-    weight_data_dir: String,
+    weight_data_dir: Option<String>,
+    /// (user, API key) pairs, in the order given on the command line.
+    trendweight_keys: Vec<(String, String)>,
     /// Built once at startup: constructing it loads and indexes the city dataset,
     /// which is too expensive to redo on every weather request.
     geocoder: ReverseGeocoder,
@@ -77,7 +84,7 @@ struct QueryArgs {
     battery_pct: Option<u8>,
     date: Option<String>,    // Optional end date in YYYYMMDD format
     duration: Option<usize>, // Optional duration in days
-    user: Option<String>,    // User for weight data (defaults to "weight")
+    user: Option<String>,    // Weight user (defaults to the first TrendWeight user)
     lat: Option<String>,
     lon: Option<String>,
 }
@@ -161,13 +168,52 @@ fn error_svg(e: impl Display, display: &DisplayProfile) -> String {
     )
 }
 
-fn weight_csv_path(state: &AppState, user: Option<&str>) -> Result<String, String> {
-    let user = user.unwrap_or("weight");
+/// Parses `--trendweight-keys`: comma-separated `user=key` pairs.
+fn parse_trendweight_keys(spec: &str) -> Result<Vec<(String, String)>, String> {
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let Some((user, key)) = entry.split_once('=') else {
+            return Err(format!(
+                "expected user=key, got an entry without '=' ({} chars)",
+                entry.len()
+            ));
+        };
+        let (user, key) = (user.trim(), key.trim());
+        if user.is_empty() || key.is_empty() {
+            return Err("user and key must both be non-empty".to_string());
+        }
+        if keys.iter().any(|(u, _)| u == user) {
+            return Err(format!("user {} is listed twice", user));
+        }
+        keys.push((user.to_string(), key.to_string()));
+    }
+    Ok(keys)
+}
+
+/// Picks a user's weight data: their TrendWeight key if they have one,
+/// otherwise `<weight-data-dir>/<user>.csv`.
+fn weight_source(state: &AppState, user: Option<&str>) -> Result<WeightSource, String> {
+    let default_user = state.trendweight_keys.first().map_or("weight", |(u, _)| u);
+    let user = user.unwrap_or(default_user);
+    if let Some((_, key)) = state.trendweight_keys.iter().find(|(u, _)| u == user) {
+        return Ok(WeightSource::TrendWeight {
+            api_key: key.clone(),
+        });
+    }
+    let Some(dir) = &state.weight_data_dir else {
+        return Err(format!(
+            "No TrendWeight key or weight data dir for user {}",
+            user
+        ));
+    };
     // Reject any path separators or traversal sequences to prevent directory traversal.
     if user.contains('/') || user.contains('\\') || user.contains("..") {
         return Err(format!("Invalid user parameter: {}", user));
     }
-    Ok(format!("{}/{}.csv", state.weight_data_dir, user))
+    Ok(WeightSource::Csv(PathBuf::from(format!(
+        "{}/{}.csv",
+        dir, user
+    ))))
 }
 
 fn weather_coordinates<'a>(state: &'a AppState, query: &'a QueryArgs) -> (&'a str, &'a str) {
@@ -294,16 +340,16 @@ async fn fred_endpoint(state: Arc<AppState>, query: QueryArgs) -> SvgResult {
 }
 
 async fn weight_forecast_endpoint(state: Arc<AppState>, query: QueryArgs) -> SvgResult {
-    let csv_path = weight_csv_path(&state, query.user.as_deref())?;
-    fetch_weight_data(Path::new(&csv_path))
+    let source = weight_source(&state, query.user.as_deref())?;
+    fetch_weight_data(source)
         .await
         .map(|data| generate_forecast_svg(&data, query.battery_pct))
         .map_err(|e| format!("fetching weight data: {}", e))
 }
 
 async fn weight_velocity_endpoint(state: Arc<AppState>, query: QueryArgs) -> SvgResult {
-    let csv_path = weight_csv_path(&state, query.user.as_deref())?;
-    fetch_weight_data(Path::new(&csv_path))
+    let source = weight_source(&state, query.user.as_deref())?;
+    fetch_weight_data(source)
         .await
         .map(|data| generate_velocity_svg(&data, query.battery_pct))
         .map_err(|e| format!("fetching weight data: {}", e))
@@ -312,6 +358,13 @@ async fn weight_velocity_endpoint(state: Arc<AppState>, query: QueryArgs) -> Svg
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    let trendweight_keys = match parse_trendweight_keys(&args.trendweight_keys) {
+        Ok(keys) => keys,
+        Err(e) => {
+            eprintln!("Invalid --trendweight-keys: {}", e);
+            std::process::exit(2);
+        }
+    };
 
     println!("\n=== iot-image Server Starting ===");
     println!("Serving e-ink bitmaps on port {}", args.port);
@@ -337,7 +390,9 @@ async fn main() {
         println!("    - http://localhost:{}/{}/png", args.port, base);
     }
     println!("Format: Raw e-ink bitmap (EPBM)");
-    println!("Weather location: ({}, {})\n", args.lat, args.lon);
+    println!("Weather location: ({}, {})", args.lat, args.lon);
+    let weight_users: Vec<&str> = trendweight_keys.iter().map(|(u, _)| u.as_str()).collect();
+    println!("TrendWeight users: [{}]\n", weight_users.join(", "));
 
     let port = args.port;
     let state = Arc::new(AppState {
@@ -348,6 +403,7 @@ async fn main() {
         stock_symbols: args.stock_symbols,
         fred_api_key: args.fred_api_key,
         weight_data_dir: args.weight_data_dir,
+        trendweight_keys,
         geocoder: ReverseGeocoder::new(),
     });
 
@@ -394,7 +450,8 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{weather_coordinates, AppState, QueryArgs};
+    use super::{parse_trendweight_keys, weather_coordinates, weight_source, AppState, QueryArgs};
+    use crate::weight::WeightSource;
     use reverse_geocoder::ReverseGeocoder;
 
     fn test_state() -> AppState {
@@ -405,7 +462,8 @@ mod tests {
             stocks_api_key: "stocks-key".to_string(),
             stock_symbols: "QQQ".to_string(),
             fred_api_key: "fred-key".to_string(),
-            weight_data_dir: "/tmp".to_string(),
+            weight_data_dir: Some("/tmp".to_string()),
+            trendweight_keys: vec![("alice".to_string(), "sk-alice".to_string())],
             geocoder: ReverseGeocoder::new(),
         }
     }
@@ -441,5 +499,37 @@ mod tests {
         };
 
         assert_eq!(weather_coordinates(&state, &query), ("40.7128", "-74.0060"));
+    }
+
+    #[test]
+    fn trendweight_keys_parse_in_order() {
+        let keys = parse_trendweight_keys(" alice=sk-a , bob=sk-b,").unwrap();
+        assert_eq!(
+            keys,
+            vec![
+                ("alice".to_string(), "sk-a".to_string()),
+                ("bob".to_string(), "sk-b".to_string())
+            ]
+        );
+        assert!(parse_trendweight_keys("").unwrap().is_empty());
+        assert!(parse_trendweight_keys("alice").is_err());
+        assert!(parse_trendweight_keys("alice=").is_err());
+        assert!(parse_trendweight_keys("alice=sk-a,alice=sk-b").is_err());
+    }
+
+    #[test]
+    fn weight_source_prefers_trendweight_then_csv() {
+        let state = test_state();
+        // No user named: the first TrendWeight user.
+        assert!(matches!(
+            weight_source(&state, None),
+            Ok(WeightSource::TrendWeight { api_key }) if api_key == "sk-alice"
+        ));
+        // A user without a key falls back to their CSV.
+        assert!(matches!(
+            weight_source(&state, Some("carol")),
+            Ok(WeightSource::Csv(path)) if path.to_str() == Some("/tmp/carol.csv")
+        ));
+        assert!(weight_source(&state, Some("../etc/passwd")).is_err());
     }
 }

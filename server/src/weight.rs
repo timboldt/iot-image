@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::Deserialize;
 use std::error::Error;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // ============================================================================
 // Layer 1: Data Structures
@@ -42,6 +42,8 @@ pub struct WeightData {
     pub kalman_states: Vec<KalmanState>,
     pub decay_projections: Vec<DecayProjection>,
     pub today: DateTime<Utc>,
+    /// Where the readings came from, for the footer: "TrendWeight" or "CSV".
+    pub source: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +86,78 @@ pub fn read_weight_csv(path: &Path) -> Result<Vec<WeightReading>, Box<dyn Error>
     readings.sort_by_key(|r| r.timestamp);
 
     Ok(readings)
+}
+
+// ============================================================================
+// Layer 2: Data Processing - TrendWeight API
+// ============================================================================
+
+const TRENDWEIGHT_MEASUREMENTS_URL: &str = "https://trendweight.com/api/v1/measurements";
+const LBS_PER_KG: f64 = 2.204_622_621_8;
+
+/// One day from `GET /api/v1/measurements`. Only the fields the charts use;
+/// TrendWeight also returns its own trend and body-fat values.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrendWeightMeasurement {
+    /// yyyy-MM-dd in the user's local timezone.
+    date: String,
+    /// Kilograms. The spec allows a number or a numeric string.
+    #[serde(deserialize_with = "number_or_string")]
+    actual_weight: f64,
+    /// True when TrendWeight filled a missed day in, rather than the scale.
+    weight_is_interpolated: bool,
+}
+
+fn number_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumOrStr {
+        Num(f64),
+        Str(String),
+    }
+    match NumOrStr::deserialize(d)? {
+        NumOrStr::Num(n) => Ok(n),
+        NumOrStr::Str(s) => s.parse().map_err(serde::de::Error::custom),
+    }
+}
+
+/// Turns TrendWeight measurements into readings: measured days only (the
+/// Kalman filter does its own smoothing across gaps), in pounds, oldest first.
+fn readings_from_trendweight(
+    measurements: Vec<TrendWeightMeasurement>,
+) -> Result<Vec<WeightReading>, Box<dyn Error>> {
+    let mut readings = Vec::new();
+    for m in measurements {
+        if m.weight_is_interpolated {
+            continue;
+        }
+        let timestamp = NaiveDate::parse_from_str(&m.date, "%Y-%m-%d")?
+            .and_hms_opt(12, 0, 0)
+            .ok_or("Invalid time")?
+            .and_utc();
+        readings.push(WeightReading {
+            timestamp,
+            weight_lbs: m.actual_weight * LBS_PER_KG,
+        });
+    }
+    readings.sort_by_key(|r| r.timestamp);
+    Ok(readings)
+}
+
+async fn fetch_trendweight_readings(api_key: &str) -> Result<Vec<WeightReading>, Box<dyn Error>> {
+    let response = reqwest::Client::new()
+        .get(TRENDWEIGHT_MEASUREMENTS_URL)
+        .bearer_auth(api_key)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("TrendWeight returned HTTP {}", status).into());
+    }
+    let measurements: Vec<TrendWeightMeasurement> = response.json().await?;
+    readings_from_trendweight(measurements)
 }
 
 // ============================================================================
@@ -273,12 +347,24 @@ pub fn calculate_decay_projection(
 // too faint on white.
 const DECAY_CONFIGS: &[(i64, &str)] = &[(365, "blue"), (180, "green"), (90, "orange"), (30, "red")];
 
-pub async fn fetch_weight_data(csv_path: &Path) -> Result<WeightData, Box<dyn Error>> {
-    // Read CSV
-    let raw_readings = read_weight_csv(csv_path)?;
+/// Where a user's weight history comes from.
+pub enum WeightSource {
+    /// A TrendWeight export or similar: `Date` and `Actual Weight` (lbs) columns.
+    Csv(PathBuf),
+    /// The TrendWeight API, with that user's `sk-` key.
+    TrendWeight { api_key: String },
+}
+
+pub async fn fetch_weight_data(source: WeightSource) -> Result<WeightData, Box<dyn Error>> {
+    let (raw_readings, source) = match source {
+        WeightSource::Csv(path) => (read_weight_csv(&path)?, "CSV"),
+        WeightSource::TrendWeight { api_key } => {
+            (fetch_trendweight_readings(&api_key).await?, "TrendWeight")
+        }
+    };
 
     if raw_readings.is_empty() {
-        return Err("No weight data found in CSV".into());
+        return Err("No weight data found".into());
     }
 
     // Process through Kalman filter
@@ -311,7 +397,22 @@ pub async fn fetch_weight_data(csv_path: &Path) -> Result<WeightData, Box<dyn Er
         kalman_states,
         decay_projections,
         today,
+        source,
     })
+}
+
+/// Footer text naming the data source and its newest reading, so a glance
+/// shows whether the chart is live (TrendWeight) or a stale CSV export.
+fn source_footer(data: &WeightData) -> String {
+    let last_reading = data.raw_readings.last().map_or("none".to_string(), |r| {
+        r.timestamp.format("%Y-%m-%d").to_string()
+    });
+    format!(
+        "{} · last reading {} · rendered {}",
+        data.source,
+        last_reading,
+        data.today.format("%Y-%m-%d %H:%M UTC")
+    )
 }
 
 // ============================================================================
@@ -592,13 +693,11 @@ pub fn generate_forecast_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
     }
 
     // Footer
-    let timestamp = Utc::now().format("%Y-%m-%d %H:%M UTC");
-
     svg.push_str(&format!(
         r#"<text x="{}" y="{}" text-anchor="middle" font-size="12" fill="black">{}</text>"#,
         width / 2,
         height - 10,
-        timestamp
+        source_footer(data)
     ));
 
     svg.push_str("</svg>");
@@ -960,6 +1059,14 @@ pub fn generate_velocity_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
         }
     }
 
+    // Footer
+    svg.push_str(&format!(
+        r#"<text x="{}" y="{}" text-anchor="middle" font-size="12" fill="black">{}</text>"#,
+        width / 2,
+        height - 10,
+        source_footer(data)
+    ));
+
     svg.push_str("</svg>");
     svg
 }
@@ -968,6 +1075,50 @@ pub fn generate_velocity_svg(data: &WeightData, battery_pct: Option<u8>) -> Stri
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn footer_names_source_and_newest_reading() {
+        let reading = |d| WeightReading {
+            timestamp: Utc.with_ymd_and_hms(2026, 11, d, 12, 0, 0).unwrap(),
+            weight_lbs: 200.0,
+        };
+        let data = WeightData {
+            raw_readings: vec![reading(29), reading(30)],
+            kalman_states: Vec::new(),
+            decay_projections: Vec::new(),
+            today: Utc.with_ymd_and_hms(2026, 12, 1, 14, 5, 0).unwrap(),
+            source: "TrendWeight",
+        };
+        assert_eq!(
+            source_footer(&data),
+            "TrendWeight · last reading 2026-11-30 · rendered 2026-12-01 14:05 UTC"
+        );
+    }
+
+    #[test]
+    fn trendweight_measurements_become_pound_readings() {
+        let json = r#"[
+            {"date": "2026-11-30", "actualWeight": "93.4", "trendWeight": 93.5,
+             "weightIsInterpolated": false, "fatIsInterpolated": false},
+            {"date": "2026-11-28", "actualWeight": 93.0, "trendWeight": 93.6,
+             "weightIsInterpolated": false, "fatIsInterpolated": true,
+             "actualFatPercent": null},
+            {"date": "2026-11-29", "actualWeight": 93.2, "trendWeight": 93.55,
+             "weightIsInterpolated": true, "fatIsInterpolated": true}
+        ]"#;
+        let measurements: Vec<TrendWeightMeasurement> = serde_json::from_str(json).unwrap();
+        let readings = readings_from_trendweight(measurements).unwrap();
+
+        // The interpolated day is dropped and the rest sorted oldest first.
+        assert_eq!(readings.len(), 2);
+        assert_eq!(
+            readings[0].timestamp,
+            Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap()
+        );
+        assert!((readings[0].weight_lbs - 205.03).abs() < 0.01);
+        // A numeric string parses like a number.
+        assert!((readings[1].weight_lbs - 205.91).abs() < 0.01);
+    }
 
     #[test]
     fn test_decay_projection_exponential() {
